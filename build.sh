@@ -45,7 +45,7 @@ echo "你可以用 cp -R ${APP_DIR} /Applications/ 进行安装"
 # 清理旧包
 rm -f *.dmg
 
-# 生成 DMG 安装包
+# 生成 DMG 安装包（系统原生 hdiutil；brew 版 create-dmg 已不兼容旧的参数风格，弃用）
 DMG_NAME="${APP_NAME} ${VERSION}.dmg"
-create-dmg "${APP_DIR}" --overwrite --out="."
+hdiutil create -volname "${APP_NAME}" -srcfolder "${APP_DIR}" -ov -format UDZO "${DMG_NAME}"
 echo "✅ DMG 安装包已生成：$DMG_NAME" 
