@@ -3,13 +3,14 @@ import HotKey
 
 /// 简化的应用协调器
 @MainActor
-class AppCoordinator {
+class AppCoordinator: NSObject {
     // MARK: - Properties
     private var window: NSWindow?
     private var speedPanel: SpeedPanelView?
     private var statusItem: NSStatusItem?
     private var hotKey: HotKey?
     private var coffeeHotKey: HotKey?
+    private var sleepHotKey: HotKey?
     private var coffeeMenuItem: NSMenuItem?
     private var timer: Timer?
     private var lastRx: UInt64 = 0
@@ -21,9 +22,13 @@ class AppCoordinator {
     private let powerManagement = PowerManagementService.shared
     private let preferencesManager = UserPreferencesManager()
     private let networkMonitor = NetworkMonitorService.shared
+    private let perAppNetworkMonitor = PerAppNetworkMonitor.shared
+
+    // MARK: - Menu items
+    private var topAppsMenu: NSMenu?
 
     // MARK: - Initialization
-    init() {
+    override init() {
         Logger.shared.info("AppCoordinator initialized")
     }
     
@@ -59,6 +64,7 @@ class AppCoordinator {
 
         hotKey = nil
         coffeeHotKey = nil
+        sleepHotKey = nil
 
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
@@ -88,10 +94,21 @@ class AppCoordinator {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
+
+        // Per-app network submenu
+        if preferencesManager.preferences.enabledMetrics.perAppNetworkDisplay {
+            setupTopAppsMenu(menu)
+        }
 
         coffeeMenuItem = NSMenuItem(title: "咖啡", action: #selector(toggleCoffee), keyEquivalent: "")
         coffeeMenuItem?.target = self
         menu.addItem(coffeeMenuItem!)
+
+        let sleepMenuItem = NSMenuItem(title: "立即睡眠", action: #selector(sleepMac), keyEquivalent: "s")
+        sleepMenuItem.keyEquivalentModifierMask = [.command, .option, .control]
+        sleepMenuItem.target = self
+        menu.addItem(sleepMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -165,6 +182,11 @@ class AppCoordinator {
         coffeeHotKey?.keyDownHandler = { [weak self] in
             self?.toggleCoffee()
         }
+
+        sleepHotKey = HotKey(key: .s, modifiers: [.control, .option, .command])
+        sleepHotKey?.keyDownHandler = { [weak self] in
+            self?.sleepMac()
+        }
     }
 
     private func startMonitoring() {
@@ -193,6 +215,85 @@ class AppCoordinator {
         }
     }
     
+    // MARK: - Per-App Network Menu
+
+    private func setupTopAppsMenu(_ menu: NSMenu) {
+        let topAppsSubmenu = NSMenu()
+        let topAppsItem = NSMenuItem(title: "网络活动", action: nil, keyEquivalent: "")
+        topAppsItem.submenu = topAppsSubmenu
+        topAppsItem.toolTip = "当前网络最活跃的 App"
+        menu.addItem(topAppsItem)
+        menu.addItem(NSMenuItem.separator())
+
+        topAppsMenu = topAppsSubmenu
+        populateTopAppsMenu()
+    }
+
+    /// 填充 Top Apps 子菜单内容
+    private func populateTopAppsMenu() {
+        guard let submenu = topAppsMenu else { return }
+
+        // 立即显示加载状态，避免阻塞菜单打开
+        submenu.removeAllItems()
+        let loadingItem = NSMenuItem(title: "正在加载...", action: nil, keyEquivalent: "")
+        loadingItem.isEnabled = false
+        submenu.addItem(loadingItem)
+
+        // 在后台线程执行 nettop
+        let monitor = perAppNetworkMonitor
+        Task.detached { [weak self, monitor] in
+            let result = monitor.fetchTopApps(limit: 5)
+            guard let self = self else { return }
+
+            // 回到主线程更新 UI
+            await MainActor.run {
+                self.renderTopAppsMenu(result: result, submenu: submenu)
+            }
+        }
+    }
+
+    /// 渲染 Top Apps 菜单内容（主线程调用）
+    private func renderTopAppsMenu(result: Result<[PerAppTrafficInfo], AppError>?, submenu: NSMenu) {
+        submenu.removeAllItems()
+
+        guard let result = result else {
+            let emptyItem = NSMenuItem(title: "无数据", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            submenu.addItem(emptyItem)
+            return
+        }
+
+        switch result {
+        case .success(let apps):
+            if apps.isEmpty {
+                let emptyItem = NSMenuItem(title: "无网络活动", action: nil, keyEquivalent: "")
+                emptyItem.isEnabled = false
+                submenu.addItem(emptyItem)
+            } else {
+                for app in apps {
+                    let item = NSMenuItem(title: formatAppMenuItem(app), action: nil, keyEquivalent: "")
+                    item.isEnabled = false
+                    if let icon = app.icon {
+                        item.image = icon.resized(to: NSSize(width: 16, height: 16))
+                    }
+                    submenu.addItem(item)
+                }
+            }
+
+        case .failure(let error):
+            let errorItem = NSMenuItem(title: "获取失败: \(error.localizedDescription)", action: nil, keyEquivalent: "")
+            errorItem.isEnabled = false
+            submenu.addItem(errorItem)
+        }
+    }
+
+    /// 格式化 App 菜单项文本
+    private func formatAppMenuItem(_ app: PerAppTrafficInfo) -> String {
+        let inStr = SystemMetricsFormatter.formatSpeed(Double(app.bytesIn))
+        let outStr = SystemMetricsFormatter.formatSpeed(Double(app.bytesOut))
+        return "\(app.name)  ↓\(inStr) ↑\(outStr)"
+    }
+
     // MARK: - Action Handlers
     @objc private func updateAll() {
         guard let speedPanel = speedPanel else { return }
@@ -300,6 +401,24 @@ class AppCoordinator {
         }
     }
 
+    /// 全局热键 ⌃⌥⌘S / 菜单「立即睡眠」：整机睡眠
+    /// 用 osascript System Events（显式睡眠，咖啡模式 PreventSystemSleep 断言拦不住它）；
+    /// 首次触发会弹一次「NetworkSpeedMonitor 想要控制系统事件」的自动化授权，允许后永久生效。
+    @objc private func sleepMac() {
+        Logger.shared.info("Sleep triggered via hotkey/menu")
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", "tell application \"System Events\" to sleep"]
+
+        do {
+            try process.run()
+            Logger.shared.info("Sleep command sent")
+        } catch {
+            Logger.shared.error("Failed to send sleep command: \(error.localizedDescription)")
+        }
+    }
+
     @objc private func showPreferences() {
         if preferencesWindowController == nil {
             preferencesWindowController = PreferencesWindowController(preferencesManager: preferencesManager)
@@ -356,17 +475,63 @@ class AppCoordinator {
             }
         }
 
-        // 处理网络自动切换设置的变更
+        // 处理偏好设置变更
         if let userInfo = notification.userInfo,
            let preferences = userInfo["preferences"] as? UserPreferences {
+            // 处理网络自动切换设置的变更
             if preferences.enabledMetrics.networkAutoSwitch {
                 startNetworkMonitoring()
             } else {
                 stopNetworkMonitoring()
             }
+
+            // 更新 per-app 网络显示
+            togglePerAppNetworkMenu(enabled: preferences.enabledMetrics.perAppNetworkDisplay)
         }
 
         // 更新UI以反映新的偏好设置
         updateAll()
+    }
+
+    /// 动态添加/移除 per-app 网络菜单
+    private func togglePerAppNetworkMenu(enabled: Bool) {
+        guard let menu = statusItem?.menu else { return }
+
+        if enabled && topAppsMenu == nil {
+            // 重新创建菜单项
+            // 找到 "网络活动" 应该插入的位置（在 coffee 之后，separator 之前）
+            setupTopAppsMenu(menu)
+        } else if !enabled && topAppsMenu != nil {
+            // 移除 "网络活动" 菜单项
+            if let item = menu.items.first(where: { $0.submenu === topAppsMenu }) {
+                menu.removeItem(item)
+            }
+            topAppsMenu = nil
+        }
+    }
+}
+
+// MARK: - NSMenuDelegate
+
+extension AppCoordinator: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        populateTopAppsMenu()
+    }
+}
+
+// MARK: - NSImage Resize Helper
+
+extension NSImage {
+    func resized(to newSize: NSSize) -> NSImage {
+        let newImage = NSImage(size: newSize)
+        newImage.lockFocus()
+        draw(
+            in: NSRect(origin: .zero, size: newSize),
+            from: NSRect(origin: .zero, size: self.size),
+            operation: .copy,
+            fraction: 1.0
+        )
+        newImage.unlockFocus()
+        return newImage
     }
 }

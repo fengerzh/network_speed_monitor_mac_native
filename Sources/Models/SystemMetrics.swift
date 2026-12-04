@@ -1,4 +1,4 @@
-import Foundation
+import Cocoa
 
 /// 用户偏好设置数据模型
 struct UserPreferences: Codable {
@@ -28,6 +28,7 @@ struct EnabledMetrics: Codable {
     var batteryLevel: Bool = true
     var timeDisplay: Bool = true
     var networkAutoSwitch: Bool = false  // 新增：网络自动切换功能
+    var perAppNetworkDisplay: Bool = true  // 新增：per-app 网络流量显示
 }
 
 /// 外观设置
@@ -193,4 +194,18 @@ struct SystemMetricsFormatter {
             return "\(bytes) B"
         }
     }
+}
+
+/// 单个 App 的网络流量信息
+struct PerAppTrafficInfo {
+    /// App 名称（或进程名，如果无法解析 bundle ID）
+    let name: String
+    /// 上传字节数（增量，非累计）
+    let bytesOut: UInt64
+    /// 下载字节数（增量，非累计）
+    let bytesIn: UInt64
+    /// 总流量
+    var totalBytes: UInt64 { bytesIn + bytesOut }
+    /// App 图标（如果可用）
+    let icon: NSImage?
 }
